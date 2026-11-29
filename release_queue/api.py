@@ -7,7 +7,9 @@ GET  /runs/{id}                   进度（含 batches / children 的放行状�
 GET  /runs/{id}/result            最终结果
 GET  /runs?status=done            列表
 GET  /runs/{id}/children          子检查及放行状态
+GET  /children/{child_id}         某个子检查（任意层级）及其下级批次
 POST /runs/{id}/cancel            取消
+POST /children/{child_id}/cancel  取消某个子检查及其整棵下级子树
 GET  /stats                       队列统计
 POST /admin/slots                 {"limit": N} 调整全局子检查上限
 ````
@@ -40,6 +42,8 @@ class Api:
             ("GET", re.compile(r"^/runs/([^/]+)/result$"), self.get_result),
             ("GET", re.compile(r"^/runs/([^/]+)/children$"), self.get_children),
             ("POST", re.compile(r"^/runs/([^/]+)/cancel$"), self.cancel),
+            ("GET", re.compile(r"^/children/([^/]+)$"), self.get_child),
+            ("POST", re.compile(r"^/children/([^/]+)/cancel$"), self.cancel_child),
             ("POST", re.compile(r"^/admin/slots$"), self.set_slots),
         ]
 
@@ -99,6 +103,13 @@ class Api:
     def cancel(self, run_id, *, query, body):
         reason = (body or {}).get("reason") or "cancelled by api"
         return 200, self.queue.cancel_run(run_id, reason)
+
+    def get_child(self, child_id, *, query, body):
+        return 200, self.queue.child_status(int(child_id))
+
+    def cancel_child(self, child_id, *, query, body):
+        reason = (body or {}).get("reason") or "cancelled by api"
+        return 200, self.queue.cancel_child(int(child_id), reason)
 
     def set_slots(self, *, query, body):
         limit = (body or {}).get("limit")

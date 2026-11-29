@@ -18,12 +18,26 @@
   * ``CheckOutcome.done(result)``：完成主检查。
   * 抛异常 -> 主检查以 cancelled + error 结束。
 
-这里内置两个示例：
+子检查也可以是多层的
+====================
+子检查的执行函数与主检查同构（``ctx`` 额外带 ``child_id`` / ``name`` /
+``payload``），返回同样的 ``CheckOutcome``：
+
+* ``pause``：该子检查自己也交出一批下级检查并让出名额；下级齐全且
+  ``run_check=True`` 时带着 ``state`` 和上一批结果重新排队续跑，可以再来一轮。
+* ``done``：向父级交回**一份**最终结果。上层永远只看到这一个结果，不会看到
+  它内部挂起过几轮、派发过多少下级。
+
+``run_child_check(queue, claimed, outcome)`` 负责把一次子检查执行写回队列。
 
 ``fanout``
     第一次运行把 ``params.fan`` 个依赖项一次性交出去（也可以分批，用
     ``params.batch_size`` 控制每批数量）。每轮续跑累计上一批结果，直到累计
     数量达到 ``params.fan``，最后做一次汇总。
+
+``chain``（子检查）
+    每轮派发 ``params.width`` 个下级，共 ``params.rounds`` 轮，用于验证
+    多层挂起/续跑与共享名额。
 
 ``slow``
     仅用于演示/测试：跑 ``params.seconds`` 秒后完成，可配合租约超时观察接手。
@@ -82,6 +96,28 @@ def run_main_check(queue: Queue, run_id: str, outcome: CheckOutcome,
     return "paused"
 
 
+def run_child_check(queue: Queue, claimed, outcome: CheckOutcome) -> str:
+    """子检查如何把一次执行结果写回队列（与 ``run_main_check`` 对称）。
+
+    ``claimed`` 是 ``ClaimedChild``：``done`` 向父级交回一份最终结果；
+    ``pause`` 交出整批下级并让出名额，等下级齐全后续跑。
+    """
+    if outcome.finished:
+        queue.submit_child_result(
+            claimed.child_id, claimed.lease.owner, claimed.lease.token,
+            result=outcome.result,
+        )
+        return "done"
+    command = PauseCommand(
+        children=outcome.children,
+        state=outcome.state,
+        run_check=outcome.run_check,
+    )
+    queue.pause_child(claimed.child_id, claimed.lease.owner,
+                      claimed.lease.token, command)
+    return "paused"
+
+
 # --------------------------------------------------------------------- 示例主检查
 def fanout_check(ctx: dict) -> CheckOutcome:
     """把 N 个依赖项分多批交出去，每批结果累计后再继续，最后汇总。"""
@@ -133,9 +169,66 @@ def slow_check(ctx: dict) -> CheckOutcome:
     )
 
 
+def chain_check(ctx: dict) -> CheckOutcome:
+    """多层示例：每轮派发 ``width`` 个下级、共 ``rounds`` 轮，然后交回汇总。
+
+    作为主检查或子检查都能用（子检查的配置来自自身 ``payload``）。
+    ``depth`` 控制还能再往下嵌套几层；``state`` 记录已完成的轮数与累计结果，
+    因此无论被哪个进程领取、中途是否被接手，续跑都能接着上一轮。
+    """
+    params = ctx.get("params") or ctx.get("payload") or {}
+    rounds = max(1, int(params.get("rounds", 2)))
+    width = max(1, int(params.get("width", 2)))
+    depth = int(params.get("depth", 2))
+
+    state = ctx.get("state") or {"rounds_done": 0, "collected": []}
+    collected = list(state.get("collected", []))
+    for item in ctx.get("last_batch_results") or []:
+        collected.append(
+            {"name": item["name"], "value": item.get("result"),
+             "error": item.get("error")}
+        )
+    rounds_done = int(state.get("rounds_done", 0))
+    if ctx.get("last_batch_no") is not None:
+        rounds_done += 1
+    if rounds_done >= rounds or depth <= 0:
+        return CheckOutcome.done(
+            {
+                "check": "chain",
+                "name": ctx.get("name"),
+                "rounds": rounds_done,
+                "width": width,
+                "depth": depth,
+                "collected": collected,
+            }
+        )
+    r = rounds_done
+    base = ctx.get("name") or ctx.get("run_id")
+    children = [
+        {
+            "name": f"{base}-r{r}-w{w}",
+            "payload": {
+                "check": "chain",
+                "rounds": rounds,
+                "width": width,
+                "depth": depth - 1,
+                "round": r,
+                "slot": w,
+            },
+        }
+        for w in range(width)
+    ]
+    return CheckOutcome.pause(
+        children,
+        state={"rounds_done": rounds_done, "collected": collected},
+        run_check=True,
+    )
+
+
 BUILTIN_CHECKS: dict[str, CheckFn] = {
     "fanout": fanout_check,
     "slow": slow_check,
+    "chain": chain_check,
 }
 
 

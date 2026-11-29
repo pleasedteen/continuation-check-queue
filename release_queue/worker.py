@@ -6,8 +6,10 @@
   * ``--role child``  只跑子检查
 
 工作进程通过原子领取（BEGIN IMMEDIATE + 过期接手）竞争执行位；租约有效期内
-同一任务只会被一个进程持有。默认常驻；``--idle-exit-after`` 空闲 N 秒后退出，
-``--max-tasks`` 做够 N 项后退出，便于演示/测试。
+同一任务只会被一个进程持有。主检查和子检查都用同一套检查函数接口：一次执行
+既可以返回最终结果，也可以再交出一批下级并挂起（见 ``checks.py``），因此
+多层的子检查在同一个 worker 里也能一轮轮跑完。
+默认常驻；``--idle-exit-after`` 空闲 N 秒后退出，``--max-tasks`` 做够 N 项后退出。
 """
 
 from __future__ import annotations
@@ -20,7 +22,13 @@ import socket
 import sys
 import time
 
-from .checks import BUILTIN_CHECKS, run_main_check, simulate_child
+from .checks import (
+    BUILTIN_CHECKS,
+    ChildOutcome,
+    run_child_check,
+    run_main_check,
+    simulate_child,
+)
 from .core import ConflictError, Queue, QueueStoppedError
 
 
@@ -118,18 +126,44 @@ class Worker:
         claimed = self.queue.claim_child(self.owner)
         if claimed is None:
             return False
+        # 用子检查 payload 里的 ``check`` 指定要执行的检查函数（可以再嵌套）；
+        # 没有则退回简单的 child_fn(name, payload) -> ChildOutcome。
+        payload = claimed.payload if isinstance(claimed.payload, dict) else {}
+        check_name = payload.get("check")
+        check_fn = self.checks.get(check_name) if check_name else None
         try:
             self.log(f"child #{claimed.child_id} {claimed.name} start")
-            outcome = self.child_fn(claimed.name, claimed.payload)
+            if check_fn is not None:
+                outcome = check_fn(claimed.context)
+            else:
+                outcome = self.child_fn(claimed.name, claimed.payload)
         except Exception as exc:  # 执行器崩溃也按一次失败结果接纳，释放名额
-            outcome = type("O", (), {"result": None, "error": f"runner crashed: {exc}"})()
+            outcome = ChildOutcome(result=None, error=f"runner crashed: {exc}")
+        if check_fn is not None and not isinstance(outcome, ChildOutcome):
+            if not outcome.finished:
+                # 子检查自己要挂起：交出状态和整批下级，让出名额
+                try:
+                    run_child_check(self.queue, claimed, outcome)
+                except ConflictError as exc:
+                    self.log(
+                        f"child #{claimed.child_id} pause rejected: {exc.reason}"
+                    )
+                    self.last_error = exc.reason
+                    return True
+                self.tasks_done += 1
+                self.log(
+                    f"child #{claimed.child_id} {claimed.name} paused with "
+                    f"{len(outcome.children)} children"
+                    f"{' (will resume)' if outcome.run_check else ''}"
+                )
+                return True
+            result, error = outcome.result, None
+        else:
+            result, error = outcome.result, outcome.error
         try:
             ack = self.queue.submit_child_result(
-                claimed.child_id,
-                self.owner,
-                claimed.lease.token,
-                result=outcome.result,
-                error=outcome.error,
+                claimed.child_id, self.owner, claimed.lease.token,
+                result=result, error=error,
             )
         except ConflictError as exc:
             # 租约过期被别人接手：迟到的结果不能改变流程
@@ -137,8 +171,12 @@ class Worker:
             self.last_error = exc.reason
             return True
         self.tasks_done += 1
-        state = "error" if outcome.error else "ok"
-        extra = " (main run requeued)" if ack.get("main_run_requeued") else ""
+        state = "error" if error else "ok"
+        extra = ""
+        if ack.get("main_run_requeued"):
+            extra = " (main run requeued)"
+        elif ack.get("parent_child_requeued"):
+            extra = " (parent child requeued)"
         self.log(f"child #{claimed.child_id} {claimed.name} {state}{extra}")
         return True
 

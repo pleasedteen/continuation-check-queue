@@ -112,6 +112,19 @@ def cmd_result(args) -> int:
     return 0
 
 
+def cmd_child(args) -> int:
+    if args.api:
+        out = _http(args.api, "GET", f"/children/{args.child_id}")
+    else:
+        queue = Queue(args.db)
+        try:
+            out = queue.child_status(int(args.child_id))
+        finally:
+            queue.close()
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_demo(args) -> int:
     from .checks import describe_status, fanout_check, run_main_check, simulate_child
     from .core import PauseCommand
@@ -190,6 +203,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--api", default=None)
         sp.add_argument("--json", action="store_true")
         sp.set_defaults(func=fn)
+
+    cp = sub.add_parser("child", help="inspect one child check (any level)")
+    cp.add_argument("child_id", type=int)
+    cp.add_argument("--db", default="queue.db")
+    cp.add_argument("--api", default=None)
+    cp.set_defaults(func=cmd_child)
 
     dp = sub.add_parser("demo", help="run one main check end-to-end locally")
     dp.add_argument("--db", default="demo-queue.db")

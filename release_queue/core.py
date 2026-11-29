@@ -36,7 +36,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional
 
 SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")
@@ -120,6 +120,10 @@ class ClaimedChild:
     name: str
     payload: Any
     lease: Lease
+    run_id: str = ""
+    parent_child_id: Optional[int] = None
+    # 与主检查的 context 同构：state / last_batch_no / last_batch_results / batches。
+    context: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -166,7 +170,31 @@ class Queue:
         self._conn.execute("PRAGMA busy_timeout = 30000")
         with open(SCHEMA_PATH, "r", encoding="utf-8") as fh:
             self._conn.executescript(fh.read())
+        self._migrate()
         self._configure(max_inflight_children)
+
+    def _migrate(self) -> None:
+        """把旧库升级到支持分层子检查的 schema（新库由 schema.sql 直接建好）。"""
+        with self._tx() as c:
+            cols = {
+                r["name"] for r in c.execute("PRAGMA table_info(children)").fetchall()
+            }
+            if "parent_child_id" not in cols:
+                c.execute(
+                    "ALTER TABLE children ADD COLUMN parent_child_id INTEGER "
+                    "REFERENCES children(id) ON DELETE CASCADE"
+                )
+            if "state_json" not in cols:
+                c.execute("ALTER TABLE children ADD COLUMN state_json TEXT")
+            if "run_check" not in cols:
+                c.execute(
+                    "ALTER TABLE children ADD COLUMN run_check INTEGER NOT NULL "
+                    "DEFAULT 0"
+                )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS children_parent_batch "
+                "ON children(parent_child_id, batch_no, idx)"
+            )
 
     # ------------------------------------------------------------ 生命周期
     @property
@@ -326,10 +354,12 @@ class Queue:
         with self._read_tx():
             run = self._run_row(run_id)
             batches: dict[int, dict] = {}
+            # 提交方视角：run 只暴露直属（顶层）子检查，下级批次通过 child_status 查看。
             for b in self._conn.execute(
                 "SELECT batch_no, COUNT(*) AS total, "
                 "SUM(status IN ('accepted','done')) AS completed "
-                "FROM children WHERE run_id = ? GROUP BY batch_no ORDER BY batch_no",
+                "FROM children WHERE run_id = ? AND parent_child_id IS NULL "
+                "GROUP BY batch_no ORDER BY batch_no",
                 (run_id,),
             ):
                 batches[b["batch_no"]] = {
@@ -341,33 +371,11 @@ class Queue:
                 }
             children = []
             for ch in self._conn.execute(
-                "SELECT * FROM children WHERE run_id = ? ORDER BY batch_no, idx",
+                "SELECT * FROM children WHERE run_id = ? "
+                "AND parent_child_id IS NULL ORDER BY batch_no, idx",
                 (run_id,),
             ):
-                b = batches.get(ch["batch_no"])
-                if b is not None:
-                    if ch["status"] == "waiting":
-                        b["waiting_for_slot"] += 1
-                    elif ch["status"] in ("admitted", "claimed"):
-                        b["admitted_or_claimed"] += 1
-                children.append(
-                    {
-                        "id": ch["id"],
-                        "batch_no": ch["batch_no"],
-                        "idx": ch["idx"],
-                        "name": ch["name"],
-                        "payload": _loads(ch["payload_json"]),
-                        "status": ch["status"],
-                        # 提交方视角：已放行 / 还在等名额
-                        "admitted": ch["status"]
-                        in ("admitted", "claimed", "accepted", "done"),
-                        "waiting_for_slot": ch["status"] == "waiting",
-                        "result": _loads(ch["result_json"]),
-                        "error": ch["error"],
-                        "admitted_at": _iso(ch["admitted_at"]),
-                        "finished_at": _iso(ch["finished_at"]),
-                    }
-                )
+                children.append(self._child_view(ch, batches.get(ch["batch_no"])))
             leases = []
             for j in self._conn.execute(
                 "SELECT * FROM jobs WHERE run_id = ? ORDER BY id", (run_id,)
@@ -406,6 +414,74 @@ class Queue:
                 "created_at": _iso(run["created_at"]),
                 "updated_at": _iso(run["updated_at"]),
                 "finished_at": _iso(run["finished_at"]),
+            }
+
+    @staticmethod
+    def _child_view(ch: sqlite3.Row, batch: Optional[dict] = None) -> dict:
+        if batch is not None:
+            if ch["status"] == "waiting":
+                batch["waiting_for_slot"] += 1
+            elif ch["status"] in ("admitted", "claimed"):
+                batch["admitted_or_claimed"] += 1
+        return {
+            "id": ch["id"],
+            "parent_child_id": ch["parent_child_id"],
+            "batch_no": ch["batch_no"],
+            "idx": ch["idx"],
+            "name": ch["name"],
+            "payload": _loads(ch["payload_json"]),
+            "status": ch["status"],
+            # 提交方视角：已放行 / 还在等名额 / 自己挂起等下级
+            "admitted": ch["status"] in ("admitted", "claimed", "accepted", "done"),
+            "waiting_for_slot": ch["status"] == "waiting",
+            "paused": ch["status"] == "paused",
+            "result": _loads(ch["result_json"]),
+            "error": ch["error"],
+            "state": _loads(ch["state_json"]),
+            "has_saved_state": ch["state_json"] is not None,
+            "run_check": bool(ch["run_check"]),
+            "admitted_at": _iso(ch["admitted_at"]),
+            "finished_at": _iso(ch["finished_at"]),
+        }
+
+    def child_status(self, child_id: int) -> dict:
+        """查看一个子检查（任意层级）及其自己提交的下级批次。"""
+        with self._read_tx():
+            ch = self._conn.execute(
+                "SELECT * FROM children WHERE id = ?", (child_id,)
+            ).fetchone()
+            if ch is None:
+                raise NotFoundError(f"child {child_id} not found")
+            batches: dict[int, dict] = {}
+            for b in self._conn.execute(
+                "SELECT batch_no, COUNT(*) AS total, "
+                "SUM(status IN ('accepted','done')) AS completed "
+                "FROM children WHERE parent_child_id = ? "
+                "GROUP BY batch_no ORDER BY batch_no",
+                (child_id,),
+            ):
+                batches[b["batch_no"]] = {
+                    "batch_no": b["batch_no"],
+                    "total": b["total"],
+                    "completed": int(b["completed"] or 0),
+                    "waiting_for_slot": 0,
+                    "admitted_or_claimed": 0,
+                }
+            subs = [
+                self._child_view(r, batches.get(r["batch_no"]))
+                for r in self._conn.execute(
+                    "SELECT * FROM children WHERE parent_child_id = ? "
+                    "ORDER BY batch_no, idx",
+                    (child_id,),
+                )
+            ]
+            return {
+                "child": self._child_view(ch),
+                "run_id": ch["run_id"],
+                "max_inflight_children": self._limit(self._conn),
+                "inflight_children": self._inflight(self._conn),
+                "batches": list(batches.values()),
+                "children": subs,
             }
 
     def result(self, run_id: str) -> dict:
@@ -560,7 +636,7 @@ class Queue:
         )
 
     def claim_child(self, owner: str) -> Optional[ClaimedChild]:
-        """领取一个已放行的子检查；过期未完成的租约直接转为可接手。"""
+        """领取一个已放行的子检查（任意层级）；过期未完成的租约直接转为可接手。"""
         now = self.now
         expires = now + self.lease_seconds
         with self._tx() as c:
@@ -581,9 +657,14 @@ class Queue:
                 "lease_token = ?, lease_expires_at = ? WHERE id = ?",
                 (owner, token, expires, row["id"]),
             )
-            payload = _loads(row["payload_json"])
-        return ClaimedChild(row["id"], row["name"], payload,
-                            Lease(owner, token, None, expires))
+            context = self._child_context(c, row)
+        return ClaimedChild(
+            row["id"], row["name"], _loads(row["payload_json"]),
+            Lease(owner, token, None, expires),
+            run_id=row["run_id"],
+            parent_child_id=row["parent_child_id"],
+            context=context,
+        )
 
     claim_job = claim_run
     claim_subcheck = claim_child
@@ -710,26 +791,44 @@ class Queue:
             ).fetchone()[0]
         ) + 1
 
-    def _insert_batch(self, c, run_id: str, batch_no: int, children: list) -> None:
+    def _insert_batch(self, c, run_id: str, batch_no: int, children: list,
+                      parent_child_id: Optional[int] = None) -> None:
         seq = int(
             c.execute("SELECT COALESCE(MAX(seq), 0) FROM children").fetchone()[0]
         )
         for idx, (name, payload) in enumerate(children):
             seq += 1
             c.execute(
-                "INSERT INTO children(run_id, batch_no, idx, seq, name, "
-                "payload_json, status) VALUES (?, ?, ?, ?, ?, ?, 'waiting')",
-                (run_id, batch_no, idx, seq, name, _dumps(payload)),
+                "INSERT INTO children(run_id, parent_child_id, batch_no, idx, seq, "
+                "name, payload_json, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting')",
+                (run_id, parent_child_id, batch_no, idx, seq, name, _dumps(payload)),
             )
 
     @staticmethod
     def _open_batches(c: sqlite3.Connection, run_id: str) -> list:
+        """该 run 仍未完成的直属批次（含自身已挂起、等下级结果的子检查）。"""
         return [
             r[0]
             for r in c.execute(
                 "SELECT DISTINCT batch_no FROM children WHERE run_id = ? "
-                "AND status IN ('waiting','admitted','claimed') ORDER BY batch_no",
+                "AND parent_child_id IS NULL "
+                "AND status IN ('waiting','admitted','claimed','paused') "
+                "ORDER BY batch_no",
                 (run_id,),
+            )
+        ]
+
+    @staticmethod
+    def _open_sub_batches(c: sqlite3.Connection, child_id: int) -> list:
+        """某个子检查自己提交、仍未完成的下级批次。"""
+        return [
+            r[0]
+            for r in c.execute(
+                "SELECT DISTINCT batch_no FROM children WHERE parent_child_id = ? "
+                "AND status IN ('waiting','admitted','claimed','paused') "
+                "ORDER BY batch_no",
+                (child_id,),
             )
         ]
 
@@ -778,12 +877,64 @@ class Queue:
                 (now, reason, run_id),
             )
             c.execute(
-                "UPDATE children SET status = 'cancelled', finished_at = ? "
-                "WHERE run_id = ? AND status IN ('waiting','admitted','claimed')",
+                "UPDATE children SET status = 'cancelled', lease_owner = NULL, "
+                "lease_expires_at = NULL, finished_at = ? "
+                "WHERE run_id = ? "
+                "AND status IN ('waiting','admitted','claimed','paused')",
                 (now, run_id),
             )
             self._admit(c, now)
         return {"run_id": run_id, "status": "cancelled"}
+
+    def cancel_child(self, child_id: int, reason: str = "cancelled") -> dict:
+        """取消一个子检查及其整棵下级子树；迟到的结果/挂起一律拒收。"""
+        now = self.now
+        with self._tx() as c:
+            ch = c.execute(
+                "SELECT * FROM children WHERE id = ?", (child_id,)
+            ).fetchone()
+            if ch is None:
+                raise NotFoundError(f"child {child_id} not found")
+            if ch["status"] in ("accepted", "done", "cancelled"):
+                raise ConflictError(f"child {child_id} is {ch['status']}")
+            ids = self._subtree_ids(c, child_id)
+            marks = ",".join("?" * len(ids))
+            c.execute(
+                f"UPDATE children SET status = 'cancelled', lease_owner = NULL, "
+                f"lease_expires_at = NULL, error = COALESCE(error, ?), "
+                f"finished_at = ? WHERE id IN ({marks}) "
+                f"AND status NOT IN ('accepted','done','cancelled')",
+                [reason, now, *ids],
+            )
+            if ch["parent_child_id"] is None:
+                # 直属批次可能因取消而齐全：归档并仍按 run_check 语义唤醒一次。
+                if self._close_batch_if_done(
+                    c, ch["run_id"], None, ch["batch_no"], now
+                ):
+                    self._advance_main_run(c, ch["run_id"], now)
+            else:
+                # 下级批次可能因此齐全：归档并把父级放回名额队列续跑。
+                if self._close_batch_if_done(
+                    c, ch["run_id"], ch["parent_child_id"], ch["batch_no"], now
+                ):
+                    self._advance_parent_child(c, ch["parent_child_id"], now)
+            self._admit(c, now)
+        return {"child_id": child_id, "status": "cancelled"}
+
+    @staticmethod
+    def _subtree_ids(c: sqlite3.Connection, root_id: int) -> list:
+        ids = [root_id]
+        frontier = [root_id]
+        while frontier:
+            nxt = []
+            for pid in frontier:
+                for r in c.execute(
+                    "SELECT id FROM children WHERE parent_child_id = ?", (pid,)
+                ):
+                    nxt.append(r["id"])
+                    ids.append(r["id"])
+            frontier = nxt
+        return ids
 
     # ------------------------------------------------------------- 结果接纳
     def complete_run(
@@ -819,9 +970,16 @@ class Queue:
         self, child_id: int, owner: str, token: int, *, result: Any = None,
         error: Optional[str] = None,
     ) -> dict:
-        """接纳一个子检查结果；若是整批最后一条，在同一事务里推进主检查一次。"""
+        """接纳一个子检查结果。
+
+        若是整批最后一条，在同一事务里只推进它的父级一次：父级可能是主检查
+        （paused -> admitted，重新入队执行位），也是是某个子检查（paused ->
+        waiting，重新参加全局名额轮转以续跑）。更高层由各自的批次齐全时继续
+        推进，因此一次接纳只会向上推进一层。
+        """
         now = self.now
-        resume = False
+        main_requeued = False
+        parent_requeued = False
         with self._tx() as c:
             ch = c.execute(
                 "SELECT * FROM children WHERE id = ?", (child_id,)
@@ -831,12 +989,15 @@ class Queue:
             run = self._run_row_locked(c, ch["run_id"])
             if ch["status"] in ("accepted", "done"):
                 raise ConflictError(f"child {child_id} already accepted")
-            if ch["status"] == "waiting":
-                raise ConflictError(f"child {child_id} has not been admitted yet")
             if ch["status"] == "cancelled":
                 raise ConflictError(f"child {child_id} is cancelled")
-            # 先校验租约：旧进程/过期租约一律 stale_lease，即使 run 已终态
+            # 先校验租约：旧进程/过期租约一律 stale_lease，即使它还没被接手、
+            # 或 run 已终态。
             self._check_child_lease(ch, owner, token, now)
+            if ch["status"] == "waiting":
+                raise ConflictError(f"child {child_id} has not been admitted yet")
+            if ch["status"] == "paused":
+                raise ConflictError(f"child {child_id} is waiting for its own children")
             if run["status"] in TERMINAL_RUN_STATUSES:
                 raise ConflictError(f"run {ch['run_id']} is {run['status']}")
             c.execute(
@@ -845,39 +1006,182 @@ class Queue:
                 "finished_at = ? WHERE id = ?",
                 (_dumps(result), error, now, child_id),
             )
-            # 名额立即释放，并在同一事务里补放给仍在等待的其它批次
-            self._admit(c, now)
-            pending = c.execute(
-                "SELECT COUNT(*) FROM children WHERE run_id = ? AND batch_no = ? "
-                "AND status != 'accepted'",
-                (run["id"], ch["batch_no"]),
-            ).fetchone()[0]
-            if pending == 0:
-                c.execute(
-                    "UPDATE children SET status = 'done' WHERE run_id = ? "
-                    "AND batch_no = ?",
-                    (run["id"], ch["batch_no"]),
+            complete = self._close_batch_if_done(
+                c, ch["run_id"], ch["parent_child_id"], ch["batch_no"], now
+            )
+            if complete and ch["parent_child_id"] is None:
+                main_requeued = self._advance_main_run(c, ch["run_id"], now)
+            elif complete:
+                parent_requeued = self._advance_parent_child(
+                    c, ch["parent_child_id"], now
                 )
-                queued = c.execute(
-                    "SELECT id FROM jobs WHERE run_id = ? AND status = 'queued'",
-                    (run["id"],),
-                ).fetchone()
-                if queued is not None:
-                    # 每批结果只推进主检查一次：最后一条结果接纳时才挂回队列
-                    cur = c.execute(
-                        "UPDATE runs SET status = 'admitted', lease_owner = NULL, "
-                        "lease_expires_at = NULL, updated_at = ? "
-                        "WHERE id = ? AND status = 'paused'",
-                        (now, run["id"]),
-                    )
-                    resume = cur.rowcount == 1
+            # 名额在接纳后立即释放，并在同一事务里补放给仍在等待的其它批次
+            # （包括刚刚因下级齐全而重新排队的父级子检查）。
+            self._admit(c, now)
         return {
             "child_id": child_id,
             "status": "accepted",
             "batch_no": ch["batch_no"],
-            "batch_complete": pending == 0,
-            "main_run_requeued": resume,
+            "batch_complete": complete,
+            "main_run_requeued": main_requeued,
+            "parent_child_requeued": parent_requeued,
         }
+
+    @staticmethod
+    def _close_batch_if_done(c, run_id: str, parent_child_id: Optional[int],
+                             batch_no: int, now: float) -> bool:
+        """某批子检查全部有结局（接纳或取消）后归档；返回该批是否刚刚齐全。"""
+        if parent_child_id is None:
+            pending = c.execute(
+                "SELECT COUNT(*) FROM children WHERE run_id = ? AND batch_no = ? "
+                "AND parent_child_id IS NULL "
+                "AND status NOT IN ('accepted','done','cancelled')",
+                (run_id, batch_no),
+            ).fetchone()[0]
+        else:
+            pending = c.execute(
+                "SELECT COUNT(*) FROM children WHERE parent_child_id = ? "
+                "AND batch_no = ? "
+                "AND status NOT IN ('accepted','done','cancelled')",
+                (parent_child_id, batch_no),
+            ).fetchone()[0]
+        if pending != 0:
+            return False
+        if parent_child_id is None:
+            c.execute(
+                "UPDATE children SET status = 'done' WHERE run_id = ? "
+                "AND batch_no = ? AND parent_child_id IS NULL "
+                "AND status = 'accepted'",
+                (run_id, batch_no),
+            )
+        else:
+            c.execute(
+                "UPDATE children SET status = 'done' WHERE parent_child_id = ? "
+                "AND batch_no = ? AND status = 'accepted'",
+                (parent_child_id, batch_no),
+            )
+        return True
+
+    @staticmethod
+    def _advance_main_run(c, run_id: str, now: float) -> bool:
+        """主检查的一批直属子检查齐全：若还有续跑令牌则挂回执行位一次。"""
+        queued = c.execute(
+            "SELECT id FROM jobs WHERE run_id = ? AND status = 'queued'",
+            (run_id,),
+        ).fetchone()
+        if queued is None:
+            return False
+        cur = c.execute(
+            "UPDATE runs SET status = 'admitted', lease_owner = NULL, "
+            "lease_expires_at = NULL, updated_at = ? "
+            "WHERE id = ? AND status = 'paused'",
+            (now, run_id),
+        )
+        return cur.rowcount == 1
+
+    @staticmethod
+    def _advance_parent_child(c, parent_child_id: int, now: float) -> bool:
+        """子检查的一批下级齐全：若它要求续跑，重新进入全局名额队列。
+
+        这里把父级从 paused 变为 waiting，随后 ``_admit``（在调用方事务里）
+        会按批次轮转重新给它名额；名额上限为 1 时也一视同仁。
+        """
+        cur = c.execute(
+            "UPDATE children SET status = 'waiting', lease_owner = NULL, "
+            "lease_token = lease_token + 1, lease_expires_at = NULL "
+            "WHERE id = ? AND status = 'paused' AND run_check = 1",
+            (parent_child_id,),
+        )
+        return cur.rowcount == 1
+
+    # ------------------------------------------------------- 子检查暂停/续跑
+    def pause_child(
+        self, child_id: int, owner: str, token: int, command: PauseCommand
+    ) -> dict:
+        """让一个正在执行的子检查挂起：交回状态 + 一整批下级检查并让出名额。
+
+        与 ``pause_run`` 语义对称：整批下级、续跑状态与 ``run_check`` 标记在
+        同一事务中写入；子检查自身立即从 ``claimed`` 变为 ``paused``，因此
+        不再占全局名额。``run_check=True`` 时，等这批下级齐全后它会重新进入
+        全局名额队列（``waiting``），被任意工作进程领取续跑。
+        """
+        if not isinstance(command, PauseCommand):
+            raise TypeError("command must be PauseCommand")
+        now = self.now
+        with self._tx() as c:
+            ch = c.execute(
+                "SELECT * FROM children WHERE id = ?", (child_id,)
+            ).fetchone()
+            if ch is None:
+                raise NotFoundError(f"child {child_id} not found")
+            run = self._run_row_locked(c, ch["run_id"])
+            if ch["status"] in ("accepted", "done"):
+                raise ConflictError(f"child {child_id} already accepted")
+            if ch["status"] == "cancelled":
+                raise ConflictError(f"child {child_id} is cancelled")
+            # 先校验租约：过期/被接手的旧持有者即使状态名还像“可操作”，也
+            # 一律 stale_lease，迟到的挂起不能改变流程。
+            self._check_child_lease(ch, owner, token, now)
+            if ch["status"] != "claimed":
+                raise ConflictError(
+                    f"child {child_id} is not running (is {ch['status']})"
+                )
+            if run["status"] in TERMINAL_RUN_STATUSES:
+                raise ConflictError(f"run {ch['run_id']} is {run['status']}")
+            if self._open_sub_batches(c, child_id):
+                raise ConflictError(
+                    f"child {child_id} still has an unfinished batch"
+                )
+            batch_no = self._next_batch_no(c, ch["run_id"])
+            children = self._normalise_children(command.children)
+            if children:
+                self._insert_batch(
+                    c, ch["run_id"], batch_no, children, parent_child_id=child_id
+                )
+            c.execute(
+                "UPDATE children SET status = 'paused', state_json = ?, "
+                "run_check = ?, lease_owner = NULL, lease_expires_at = NULL "
+                "WHERE id = ?",
+                (_dumps(command.state), 1 if command.run_check else 0, child_id),
+            )
+            if command.run_check and not children:
+                # 空批次 = 只让出名额、立即重新排队（例如主动让出 CPU）
+                c.execute(
+                    "UPDATE children SET status = 'waiting' WHERE id = ?",
+                    (child_id,),
+                )
+            self._admit(c, now)
+            open_batches = self._open_sub_batches(c, child_id)
+        return {
+            "child_id": child_id,
+            "run_id": ch["run_id"],
+            "status": "paused",
+            "batch_no": batch_no if children else None,
+            "children_queued": len(children),
+            "run_check": bool(command.run_check),
+            "open_batches": open_batches,
+        }
+
+    def resume_child(self, child_id: int) -> dict:
+        """手动把已挂起、且没有未完成下级的子检查重新挂回名额队列。"""
+        now = self.now
+        with self._tx() as c:
+            ch = c.execute(
+                "SELECT * FROM children WHERE id = ?", (child_id,)
+            ).fetchone()
+            if ch is None:
+                raise NotFoundError(f"child {child_id} not found")
+            if ch["status"] != "paused":
+                raise ConflictError(f"child {child_id} is {ch['status']}")
+            if self._open_sub_batches(c, child_id):
+                raise ConflictError(
+                    f"child {child_id} still has an unfinished batch"
+                )
+            c.execute(
+                "UPDATE children SET status = 'waiting' WHERE id = ?", (child_id,)
+            )
+            self._admit(c, now)
+        return {"child_id": child_id, "status": "waiting"}
 
     # ------------------------------------------------------------- 内部工具
     def _run_row_locked(self, c: sqlite3.Connection, run_id: str) -> sqlite3.Row:
@@ -911,33 +1215,17 @@ class Queue:
             {"batch_no": r[0], "total": r[1]}
             for r in c.execute(
                 "SELECT batch_no, COUNT(*) FROM children WHERE run_id = ? "
+                "AND parent_child_id IS NULL "
                 "GROUP BY batch_no ORDER BY batch_no",
                 (run["id"],),
             )
         ]
-        # 最近一批已经全部被接纳的子检查结果，随续跑状态一起交回主检查。
-        last_batch_no = c.execute(
-            "SELECT MAX(batch_no) FROM children WHERE run_id = ? "
-            "AND status IN ('accepted','done')",
-            (run["id"],),
-        ).fetchone()[0]
+        # 最近一批已经全部有结局的直属子检查结果，随续跑状态一起交回。
+        last_batch_no = self._last_complete_batch(c, run["id"], None)
         last_batch_results = []
         if last_batch_no is not None:
-            last_batch_results = [
-                {
-                    "child_id": r["id"],
-                    "idx": r["idx"],
-                    "name": r["name"],
-                    "payload": _loads(r["payload_json"]),
-                    "result": _loads(r["result_json"]),
-                    "error": r["error"],
-                }
-                for r in c.execute(
-                    "SELECT * FROM children WHERE run_id = ? AND batch_no = ? "
-                    "ORDER BY idx",
-                    (run["id"], last_batch_no),
-                )
-            ]
+            last_batch_results = self._batch_results(c, run["id"], None,
+                                                     last_batch_no)
         return {
             "run_id": run["id"],
             "check_name": run["check_name"],
@@ -948,6 +1236,79 @@ class Queue:
             "last_batch_results": last_batch_results,
             "lease": {"owner": None, "token": token, "cursor": cursor},
         }
+
+    def _child_context(self, c: sqlite3.Connection, ch) -> dict:
+        """子检查续跑上下文：与主检查同构，也只有自己这一层的直接下级。"""
+        batches = [
+            {"batch_no": r[0], "total": r[1]}
+            for r in c.execute(
+                "SELECT batch_no, COUNT(*) FROM children WHERE parent_child_id = ? "
+                "GROUP BY batch_no ORDER BY batch_no",
+                (ch["id"],),
+            )
+        ]
+        last_batch_no = self._last_complete_batch(c, ch["run_id"], ch["id"])
+        last_batch_results = []
+        if last_batch_no is not None:
+            last_batch_results = self._batch_results(c, ch["run_id"], ch["id"],
+                                                     last_batch_no)
+        return {
+            "child_id": ch["id"],
+            "run_id": ch["run_id"],
+            "parent_child_id": ch["parent_child_id"],
+            "name": ch["name"],
+            "payload": _loads(ch["payload_json"]),
+            "state": _loads(ch["state_json"]),
+            "batches": batches,
+            "last_batch_no": last_batch_no,
+            "last_batch_results": last_batch_results,
+        }
+
+    @staticmethod
+    def _last_complete_batch(c: sqlite3.Connection, run_id: str,
+                             parent_child_id: Optional[int]) -> Optional[int]:
+        """最近一批“已经齐全”的批次号（可能是被取消的批次，用于续跑感知）。"""
+        if parent_child_id is None:
+            row = c.execute(
+                "SELECT MAX(batch_no) FROM children WHERE run_id = ? "
+                "AND parent_child_id IS NULL AND status IN ('accepted','done','cancelled')",
+                (run_id,),
+            ).fetchone()
+        else:
+            row = c.execute(
+                "SELECT MAX(batch_no) FROM children WHERE parent_child_id = ? "
+                "AND status IN ('accepted','done','cancelled')",
+                (parent_child_id,),
+            ).fetchone()
+        return row[0]
+
+    @staticmethod
+    def _batch_results(c: sqlite3.Connection, run_id: str,
+                       parent_child_id: Optional[int], batch_no: int) -> list:
+        if parent_child_id is None:
+            rows = c.execute(
+                "SELECT * FROM children WHERE run_id = ? AND batch_no = ? "
+                "AND parent_child_id IS NULL ORDER BY idx",
+                (run_id, batch_no),
+            )
+        else:
+            rows = c.execute(
+                "SELECT * FROM children WHERE parent_child_id = ? AND batch_no = ? "
+                "ORDER BY idx",
+                (parent_child_id, batch_no),
+            )
+        return [
+            {
+                "child_id": r["id"],
+                "idx": r["idx"],
+                "name": r["name"],
+                "payload": _loads(r["payload_json"]),
+                "status": r["status"],
+                "result": _loads(r["result_json"]),
+                "error": r["error"],
+            }
+            for r in rows
+        ]
 
     # ------------------------------------------------------------- 过期接手
     def _reap_locked(self, c: sqlite3.Connection, now: float) -> None:
@@ -1056,6 +1417,7 @@ def _wrap(fn):
 
 
 Queue.pause_run = _wrap(Queue.pause_run)
+Queue.pause_child = _wrap(Queue.pause_child)
 Queue.complete_run = _wrap(Queue.complete_run)
 Queue.fail_run = _wrap(Queue.fail_run)
 Queue.submit_child_result = _wrap(Queue.submit_child_result)
